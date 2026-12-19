@@ -1,204 +1,265 @@
-#include <ctype.h>
-#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <stdint.h>
 
-#define OK 0
-#define BASE_ERR 1
-#define NUMBER_ERR 2
-#define OVERFLOW_ERR 3
+typedef enum {
+    SUCCESS = 0,
+    ERR_NULL,
+    ERR_MEMORY,
+    ERR_VALUE,
+    ERR_BASE,
+    ERR_OVERFLOW,
+    ERR_EOF
+} status_t;
 
-#define MAX_LINE 4096
+enum {
+    BASE_MIN = 2,
+    BASE_MAX = 36,
+    OUT_BASES = 4
+};
+
+static const char *status_text(status_t st) {
+    switch (st) {
+        case SUCCESS:      return "успешно";
+        case ERR_NULL:     return "пустой указатель";
+        case ERR_MEMORY:   return "не хватает памяти";
+        case ERR_VALUE:    return "некорректное значение";
+        case ERR_BASE:     return "основание должно быть целым числом от 2 до 36";
+        case ERR_OVERFLOW: return "переполнение";
+        case ERR_EOF:      return "ввод закончился";
+        default:           return "неизвестная ошибка";
+    }
+}
+
+static status_t read_line(FILE *in, char **out) {
+    if (in == NULL || out == NULL) return ERR_NULL;
+    if (*out != NULL) return ERR_VALUE;
+
+    size_t cap = 32, len = 0;
+    char *buf = malloc(cap);
+    if (buf == NULL) return ERR_MEMORY;
+
+    int c;
+    while ((c = fgetc(in)) != EOF && c != '\n') {
+        if (len + 1 >= cap) {
+            if (cap > SIZE_MAX / 2) { free(buf); return ERR_MEMORY; }
+            char *nb = realloc(buf, cap * 2);
+            if (nb == NULL) { free(buf); return ERR_MEMORY; }
+            buf = nb;
+            cap *= 2;
+        }
+        buf[len++] = (char)c;
+    }
+    if (ferror(in)) { free(buf); return ERR_VALUE; }
+    if (c == EOF && len == 0) { free(buf); return ERR_EOF; }
+
+    while (len > 0 && (buf[len-1] == ' ' || buf[len-1] == '\t' || buf[len-1] == '\r')) len--;
+    buf[len] = '\0';
+    *out = buf;
+    return SUCCESS;
+}
 
 static int digit_value(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
     return -1;
 }
 
-static int parse_long(const char *s, long *out) {
-    if (!s || !*s || !out) return 0;
+static status_t parse_number(const char *s, int base, long long *out) {
+    if (s == NULL || out == NULL) return ERR_NULL;
+    if (base < BASE_MIN || base > BASE_MAX) return ERR_BASE;
 
-    int sign = 1;
-    const char *p = s;
-    if (*p == '+' || *p == '-') {
-        if (*p == '-') sign = -1;
-        p++;
+    int negative = (s[0] == '-');
+    if (s[0] == '-' || s[0] == '+') s++;
+    if (*s == '\0') return ERR_VALUE;
+
+    unsigned long long value = 0;
+    for (; *s != '\0'; s++) {
+        int digit = digit_value(*s);
+        if (digit < 0 || digit >= base) return ERR_VALUE;
+        if (value > ((unsigned long long)LLONG_MAX - (unsigned long long)digit) / (unsigned long long)base)
+            return ERR_OVERFLOW;
+        value = value * (unsigned long long)base + (unsigned long long)digit;
     }
-    if (!*p) return 0; 
-
-    unsigned long val = 0;
-    unsigned long limit = (sign == 1) ? (unsigned long)LONG_MAX : (unsigned long)LONG_MAX + 1UL;
-
-    for (; *p; p++) {
-        if (*p < '0' || *p > '9') return 0;
-        unsigned long d = (unsigned long)(*p - '0');
-        if (val > (limit - d) / 10UL) return 0;
-        val = val * 10UL + d;
-    }
-
-    if (sign == 1) {
-        *out = (long)val;
-    } else if (val == (unsigned long)LONG_MAX + 1UL) {
-        *out = LONG_MIN;
-    } else {
-        *out = -(long)val;
-    }
-    return 1;
+    *out = negative ? -(long long)value : (long long)value;
+    return SUCCESS;
 }
 
-static int parse_number(const char *s, int base, long long *out) {
-    if (!s || !*s) return NUMBER_ERR;
+static status_t format_number(long long value, int base, char **out) {
+    if (out == NULL) return ERR_NULL;
+    if (*out != NULL) return ERR_VALUE;
+    if (base < BASE_MIN || base > BASE_MAX) return ERR_BASE;
 
-    int sign = 1;
-    if (*s == '-') { sign = -1; s++; }
-    else if (*s == '+') { s++; }
+    char tmp[70];
+    size_t pos = sizeof tmp;
+    tmp[--pos] = '\0';
 
-    if (!*s) return NUMBER_ERR;
+    unsigned long long magnitude = (value < 0) ? (unsigned long long)(-value)
+                                               : (unsigned long long)value;
+    if (magnitude == 0) tmp[--pos] = '0';
+    while (magnitude > 0) {
+        unsigned int digit = (unsigned int)(magnitude % (unsigned long long)base);
+        tmp[--pos] = (char)(digit < 10 ? '0' + digit : 'A' + (digit - 10));
+        magnitude /= (unsigned long long)base;
+    }
+    if (value < 0) tmp[--pos] = '-';
 
-    long long val = 0;
-    int any = 0;
+    size_t len = strlen(tmp + pos);
+    char *buf = malloc(len + 1);
+    if (buf == NULL) return ERR_MEMORY;
+    memcpy(buf, tmp + pos, len + 1);
+    *out = buf;
+    return SUCCESS;
+}
 
-    for (; *s; s++) {
-        int d = digit_value(*s);
-        if (d < 0 || d >= base) return NUMBER_ERR;
-        any = 1;
+static status_t checked_add(long long a, long long b, long long *out) {
+    if (out == NULL) return ERR_NULL;
+    if (b > 0 && a > LLONG_MAX - b) return ERR_OVERFLOW;
+    if (b < 0 && a < -LLONG_MAX - b) return ERR_OVERFLOW;
+    *out = a + b;
+    return SUCCESS;
+}
 
-        if (val > (LLONG_MAX - (long long)d) / (long long)base) {
-            return OVERFLOW_ERR;
+static long long absolute(long long v) {
+    return (v < 0) ? -v : v;
+}
+
+typedef struct {
+    size_t count;
+    long long max_abs;
+    long long sum;
+    int sum_overflow;
+} Result;
+
+static status_t result_add(Result *r, long long value) {
+    if (r == NULL) return ERR_NULL;
+    if (r->count == 0 || absolute(value) > absolute(r->max_abs)) r->max_abs = value;
+    r->count++;
+    if (!r->sum_overflow && checked_add(r->sum, value, &r->sum) != SUCCESS) r->sum_overflow = 1;
+    return SUCCESS;
+}
+
+static status_t ask_base(FILE *in, int *base) {
+    if (in == NULL || base == NULL) return ERR_NULL;
+
+    for (;;) {
+        printf("Введите основание системы счисления (2..36): ");
+        fflush(stdout);
+
+        char *line = NULL;
+        status_t st = read_line(in, &line);
+        if (st != SUCCESS) {
+            free(line);
+            return st;
         }
-        val = val * (long long)base + (long long)d;
-    }
 
-    if (!any) return NUMBER_ERR;
-    *out = (sign == -1) ? -val : val;
-    return OK;
+        size_t len = strlen(line);
+        int valid = (len > 0 && len <= 2);
+        int value = 0;
+        for (size_t i = 0; valid && i < len; i++) {
+            if (line[i] < '0' || line[i] > '9') valid = 0;
+            else value = value * 10 + (line[i] - '0');
+        }
+        free(line);
+
+        if (valid && value >= BASE_MIN && value <= BASE_MAX) {
+            *base = value;
+            return SUCCESS;
+        }
+        printf("Ошибка: %s\n", status_text(ERR_BASE));
+    }
 }
 
-static void print_in_base(long long val, int base, FILE *out) {
-    if (val == 0) {
-        fputc('0', out);
-        return;
+static status_t read_numbers(FILE *in, int base, Result *result) {
+    if (in == NULL || result == NULL) return ERR_NULL;
+
+    printf("Вводите числа по одному в строке (цифры больше 9 — прописные буквы), окончание — Stop\n");
+
+    status_t st = SUCCESS;
+    int reading = 1;
+    while (reading && st == SUCCESS) {
+        printf("> ");
+        fflush(stdout);
+
+        char *line = NULL;
+        st = read_line(in, &line);
+        if (st == ERR_EOF) {
+            printf("\nВвод закончился без Stop, используем введённые числа\n");
+            st = SUCCESS;
+            reading = 0;
+        } else if (st == SUCCESS) {
+            const char *s = line;
+            while (*s == ' ' || *s == '\t') s++;
+            if (strcmp(s, "Stop") == 0) {
+                reading = 0;
+            } else if (*s != '\0') {
+                long long value = 0;
+                status_t parse_st = parse_number(s, base, &value);
+                if (parse_st == SUCCESS) {
+                    st = result_add(result, value);
+                } else if (parse_st == ERR_OVERFLOW) {
+                    printf("Ошибка: число слишком велико, оно не учтено\n");
+                } else {
+                    printf("Ошибка: '%s' не является числом в системе с основанием %d\n", s, base);
+                }
+            }
+        }
+        free(line);
     }
+    return st;
+}
 
-    char buf[80];
-    int n = 0;
-    int neg = 0;
-    unsigned long long uv;
+static status_t print_number(const char *title, long long value, int base) {
+    if (title == NULL) return ERR_NULL;
 
-    if (val < 0) {
-        neg = 1;
-        uv = (unsigned long long)(-(val + 1)) + 1ULL;
-    } else {
-        uv = (unsigned long long)val;
+    const int bases[OUT_BASES] = {9, 18, 27, 36};
+
+    char *text = NULL;
+    status_t st = format_number(value, base, &text);
+    if (st == SUCCESS) printf("%s: %s (основание %d)\n", title, text, base);
+    free(text);
+    text = NULL;
+
+    for (int i = 0; i < OUT_BASES && st == SUCCESS; i++) {
+        st = format_number(value, bases[i], &text);
+        if (st == SUCCESS) printf("    основание %2d: %s\n", bases[i], text);
+        free(text);
+        text = NULL;
     }
-
-    while (uv > 0) {
-        int d = (int)(uv % (unsigned long long)base);
-        buf[n++] = (d < 10) ? (char)('0' + d) : (char)('A' + d - 10);
-        uv /= (unsigned long long)base;
-    }
-
-    if (neg) fputc('-', out);
-    while (n > 0) fputc(buf[--n], out);
+    return st;
 }
 
 int main(void) {
-    char line[MAX_LINE];
-
-    printf("Enter base (2..36): ");
-    fflush(stdout);
-    if (!fgets(line, sizeof(line), stdin)) {
-        fprintf(stderr, "Error: cannot read base\n");
-        return BASE_ERR;
+    int base = 0;
+    status_t st = ask_base(stdin, &base);
+    if (st != SUCCESS) {
+        fprintf(stderr, "\nОшибка: %s\n", status_text(st));
+        return 1;
     }
 
-    long bval;
-    if (!parse_long(line, &bval)) {
-        fprintf(stderr, "Error: invalid base\n");
-        return BASE_ERR;
-    }
-    if (bval < 2 || bval > 36) {
-        fprintf(stderr, "Error: base must be in [2..36]\n");
-        return BASE_ERR;
-    }
-    int base = (int)bval;
-
-    printf("Enter numbers in base %d, \"Stop\" to finish:\n", base);
-    fflush(stdout);
-
-    long long sum = 0;
-    long long max_val = 0;
-    long long max_abs = 0;
-    int has_max = 0;
-    int numbers_count = 0;
-
-    while (fgets(line, sizeof(line), stdin)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
-            line[--len] = '\0';
-        }
-        if (len == 0) continue;
-
-        if (strcmp(line, "Stop") == 0) break;
-
-        long long val;
-        int s = parse_number(line, base, &val);
-        if (s == OVERFLOW_ERR) {
-            fprintf(stderr, "Warning: '%s' overflows long long, skipped\n", line);
-            continue;
-        }
-        if (s != OK) {
-            fprintf(stderr, "Warning: '%s' is not a valid number in base %d\n", line, base);
-            continue;
-        }
-
-        if ((val > 0 && sum > LLONG_MAX - val) ||
-            (val < 0 && sum < LLONG_MIN - val)) {
-            fprintf(stderr, "Warning: sum overflow at '%s', skipped\n", line);
-            continue;
-        }
-        sum += val;
-        numbers_count++;
-
-        long long abs_v = (val < 0) ? -val : val;
-        if (!has_max || abs_v > max_abs) {
-            max_abs = abs_v;
-            max_val = val;
-            has_max = 1;
-        }
+    Result result = {0, 0, 0, 0};
+    st = read_numbers(stdin, base, &result);
+    if (st != SUCCESS) {
+        fprintf(stderr, "Ошибка: %s\n", status_text(st));
+        return 1;
     }
 
-    printf("\n");
-
-    if (numbers_count == 0) {
-        printf("No numbers entered\n");
-        return OK;
+    if (result.count == 0) {
+        printf("Числа не введены\n");
+        return 0;
     }
 
-    int bases[] = {9, 18, 27, 36};
-
-    printf(" Maximum by absolute value \n");
-    printf("base 10: ");
-    print_in_base(max_val, 10, stdout);
-    printf("\n");
-    for (int i = 0; i < 4; ++i) {
-        printf("base %2d: ", bases[i]);
-        print_in_base(max_val, bases[i], stdout);
-        printf("\n");
+    printf("\nВведено чисел: %zu\n", result.count);
+    st = print_number("Максимальное по модулю", result.max_abs, base);
+    if (st == SUCCESS) {
+        if (result.sum_overflow) printf("Сумма: не помещается в long long, вывод невозможен\n");
+        else st = print_number("Сумма", result.sum, base);
     }
-
-    printf("\n Sum \n");
-    printf("base 10: ");
-    print_in_base(sum, 10, stdout);
-    printf("\n");
-    for (int i = 0; i < 4; ++i) {
-        printf("base %2d: ", bases[i]);
-        print_in_base(sum, bases[i], stdout);
-        printf("\n");
+    if (st != SUCCESS) {
+        fprintf(stderr, "Ошибка: %s\n", status_text(st));
+        return 1;
     }
-
-    return OK;
+    return 0;
 }

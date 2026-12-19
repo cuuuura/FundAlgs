@@ -41,7 +41,7 @@ static int is_latin_char(int c) {
 
 static int is_space_char(int c) {
     return (c == ' ' || c == '\t' || c == '\n' ||
-            c == '\v' || c == '\f' || c == '\r');
+            c == '\v' || c == '\f' || c ==  '\r');
 }
 
 static status_t byte_to_hex(unsigned char c, char *out) {

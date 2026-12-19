@@ -39,8 +39,7 @@ static int digit_value(char c) {
 }
 
 static int is_space_char(int c) {
-    return (c == ' ' || c == '\t' || c == '\n' ||
-            c == '\v' || c == '\f' || c == '\r');
+    return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
 }
 
 static status_t same_file(const char *a, const char *b, int *out) {
@@ -144,12 +143,15 @@ static status_t to_decimal(const char *tok, size_t len, int base, char **out) {
     }
 
     while (n > 1 && d[n - 1] == 0) n--;
+
     for (size_t i = 0; i < n / 2; i++) {
         char t = d[i];
         d[i] = d[n - 1 - i];
         d[n - 1 - i] = t;
     }
+
     for (size_t i = 0; i < n; i++) d[i] = (char)('0' + d[i]);
+    
     d[n] = '\0';
     *out = d;
     return OK;
